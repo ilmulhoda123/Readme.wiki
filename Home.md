@@ -1,113 +1,144 @@
-Welcome to the Readme wiki!
+# Connect to Azure Account
+Connect-AzAccount -ErrorAction Stop
 
-# Connect to Azure
-Connect-AzAccount
+# Get Azure Access Token
+$token = (Get-AzAccessToken -ResourceUrl "https://management.azure.com").Token
 
-# Get all subscriptions
-$subscriptions = Get-AzSubscription
+# Initialize results array
 $results = @()
 
-foreach ($sub in $subscriptions) {
-    # Set subscription context
-    Set-AzContext -Subscription $sub.Id | Out-Null
+function Get-WebApps {
+    param(
+        [string]$SubscriptionId,
+        [string]$Token
+    )
+    $uri = "https://management.azure.com/subscriptions/$SubscriptionId/providers/Microsoft.Web/sites?api-version=2022-03-01"
+    $allWebApps = @()
     
-    # Get access token
-    $token = (Get-AzAccessToken -ResourceUrl "https://management.azure.com").Token
-    $headers = @{
-        Authorization = "Bearer $token"
-        'Content-Type' = 'application/json'
+    do {
+        $response = Invoke-RestMethod -Uri $uri -Method Get -Headers @{ 
+            Authorization = "Bearer $Token"
+        }
+        $allWebApps += $response.value
+        $uri = $response.nextLink
+    } while ($uri)
+    
+    return $allWebApps
+}
+
+function Get-Slots {
+    param(
+        [object]$WebApp,
+        [string]$SubscriptionId,
+        [string]$Token
+    )
+    $resourceGroup = $WebApp.id.Split("/")[4]
+    $appName = $WebApp.name
+    $uri = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$resourceGroup/providers/Microsoft.Web/sites/$appName/slots?api-version=2022-03-01"
+    $allSlots = @()
+    
+    do {
+        $response = Invoke-RestMethod -Uri $uri -Method Get -Headers @{ 
+            Authorization = "Bearer $Token"
+        }
+        $allSlots += $response.value
+        $uri = $response.nextLink
+    } while ($uri)
+    
+    return $allSlots
+}
+
+function Process-WebApp {
+    param(
+        [object]$WebApp,
+        [string]$SubscriptionName,
+        [string]$SubscriptionId,
+        [string]$DeploymentType
+    )
+    
+    $resourceGroup = $WebApp.id.Split("/")[4]
+    $appName = $WebApp.name
+    $location = $WebApp.location
+    $aspId = $WebApp.properties.serverFarmId
+
+    # Get custom domains (excluding Azure default domains)
+    $customDomains = $WebApp.properties.hostNames | Where-Object { 
+        $_ -notmatch "\.azurewebsites\.net$" -and 
+        $_ -notmatch "\.scm\.azurewebsites\.net$"
     }
 
-    # Get all web apps in the subscription
-    $webAppsUri = "https://management.azure.com/subscriptions/$($sub.Id)/providers/Microsoft.Web/sites?api-version=2022-03-01"
-    $webAppsResponse = Invoke-RestMethod -Uri $webAppsUri -Method Get -Headers $headers
-    $webApps = $webAppsResponse.value
-    
-    # Paginate through results if necessary
-    while ($webAppsResponse.nextLink) {
-        $webAppsResponse = Invoke-RestMethod -Uri $webAppsResponse.nextLink -Method Get -Headers $headers
-        $webApps += $webAppsResponse.value
+    # If no custom domains, return a single record with empty domain fields
+    if (-not $customDomains) {
+        return [PSCustomObject]@{
+            SubscriptionName     = $SubscriptionName
+            SubscriptionId       = $SubscriptionId
+            ResourceGroup        = $resourceGroup
+            WebAppName           = $appName
+            DeploymentType       = $DeploymentType
+            Region               = $location
+            AppServicePlanId     = $aspId
+            CustomDomain         = $null
+            BindingType          = $null
+            SSLName              = $null
+            SSLId                = $null
+            SSLThumbprint        = $null
+        }
     }
 
-    foreach ($webApp in $webApps) {
-        # Process main web app
-        $webAppDetails = Invoke-RestMethod -Uri $webApp.id -Method Get -Headers $headers
-        $results += ProcessWebApp -WebApp $webAppDetails -Subscription $sub -DeploymentType "Main"
-
-        # Get deployment slots
-        $slotsUri = "$($webApp.id)/slots?api-version=2022-03-01"
-        try {
-            $slotsResponse = Invoke-RestMethod -Uri $slotsUri -Method Get -Headers $headers
-            $slots = $slotsResponse.value
-            
-            # Paginate through slots if necessary
-            while ($slotsResponse.nextLink) {
-                $slotsResponse = Invoke-RestMethod -Uri $slotsResponse.nextLink -Method Get -Headers $headers
-                $slots += $slotsResponse.value
-            }
-
-            foreach ($slot in $slots) {
-                $slotDetails = Invoke-RestMethod -Uri $slot.id -Method Get -Headers $headers
-                $results += ProcessWebApp -WebApp $slotDetails -Subscription $sub -DeploymentType "Deployment Slot"
-            }
+    # Process each custom domain
+    foreach ($domain in $customDomains) {
+        $sslState = $WebApp.properties.hostNameSslStates | Where-Object { $_.name -eq $domain }
+        
+        $output = [PSCustomObject]@{
+            SubscriptionName     = $SubscriptionName
+            SubscriptionId       = $SubscriptionId
+            ResourceGroup        = $resourceGroup
+            WebAppName           = $appName
+            DeploymentType       = $DeploymentType
+            Region               = $location
+            AppServicePlanId     = $aspId
+            CustomDomain         = $domain
+            BindingType          = $sslState.sslState
+            SSLName              = if ($sslState.certificateResourceId) { $sslState.certificateResourceId.Split('/')[-1] } else { $null }
+            SSLId                = $sslState.certificateResourceId
+            SSLThumbprint        = $sslState.thumbprint
         }
-        catch {
-            Write-Warning "No deployment slots found for $($webApp.name)"
-        }
+        
+        # Add to results
+        $output
     }
 }
 
-# Process web app/slot data
-function ProcessWebApp {
-    param (
-        $WebApp,
-        $Subscription,
-        $DeploymentType
-    )
+# Get all subscriptions
+$subscriptions = Get-AzSubscription
 
-    # Initialize arrays for multiple values
-    $customDomains = @()
-    $bindingTypes = @()
-    $sslNames = @()
-    $sslIds = @()
-    $thumbprints = @()
+foreach ($sub in $subscriptions) {
+    try {
+        Set-AzContext -Subscription $sub.Id | Out-Null
+        $webApps = Get-WebApps -SubscriptionId $sub.Id -Token $token
+        
+        foreach ($webApp in $webApps) {
+            # Process main webapp
+            $results += Process-WebApp -WebApp $webApp `
+                -SubscriptionName $sub.Name `
+                -SubscriptionId $sub.Id `
+                -DeploymentType "Main"
 
-    # Process SSL bindings and custom domains
-    foreach ($sslState in $WebApp.properties.hostNameSslStates) {
-        if ($sslState.name -notmatch "\.azurewebsites\.net$" -and $sslState.name -notmatch "\.scm\.azurewebsites\.net$") {
-            $customDomains += $sslState.name
-            $bindingTypes += $sslState.sslState
-            
-            if ($sslState.certificateResourceId) {
-                $sslNames += ($sslState.certificateResourceId -split '/')[-1]
-                $sslIds += $sslState.certificateResourceId
+            # Get and process deployment slots
+            $slots = Get-Slots -WebApp $webApp -SubscriptionId $sub.Id -Token $token
+            foreach ($slot in $slots) {
+                $results += Process-WebApp -WebApp $slot `
+                    -SubscriptionName $sub.Name `
+                    -SubscriptionId $sub.Id `
+                    -DeploymentType "Slot"
             }
-            else {
-                $sslNames += ""
-                $sslIds += ""
-            }
-            
-            $thumbprints += $sslState.thumbprint
         }
     }
-
-    # Create output object
-    [PSCustomObject]@{
-        'Subscription Name'        = $Subscription.Name
-        'Subscription ID'          = $Subscription.Id
-        'Resource Group'           = $WebApp.id.Split('/')[4]
-        'WebApp Name'              = $WebApp.name
-        'Deployment Type'          = $DeploymentType
-        'Region'                   = $WebApp.location
-        'App Service Plan ID'      = $WebApp.properties.serverFarmId
-        'Custom Domains'           = ($customDomains -join ';')
-        'Binding Type'             = ($bindingTypes -join ';')
-        'SSL Certificate Name'     = ($sslNames -join ';')
-        'SSL Certificate ID'       = ($sslIds -join ';')
-        'SSL Thumbprint'           = ($thumbprints -join ';')
+    catch {
+        Write-Warning "Error processing subscription $($sub.Name): $_"
     }
 }
 
 # Export results to CSV
-$results | Export-Csv -Path "WebApps_DeploymentSlots_Details.csv" -NoTypeInformation -Encoding UTF8
-Write-Host "Export completed successfully!" -ForegroundColor Green
+$results | Export-Csv -Path "WebApps_Details.csv" -NoTypeInformation
+Write-Host "Export completed successfully. File saved as: WebApps_Details.csv"
