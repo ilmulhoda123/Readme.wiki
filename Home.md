@@ -93,3 +93,6 @@ foreach ($keyVault in $keyVaults) {
 
 # Export output to CSV
 $output | Export-Csv -Path "networking_details.csv" -NoTypeInformation
+
+
+https://bookmyseat.ltimindtree.com/ui/employee/seatinfo?buildingcode=B0029&floor=17&seatno=KOL-MER-17F-B115&p=aaaaaaaaaa
